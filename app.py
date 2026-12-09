@@ -3,16 +3,10 @@ Anyone can VIEW. Only people with the password can add players / enter, edit or 
 Data lives in squash_data.json inside a separate private GitHub repo, so it survives restarts.
 """
 import base64
-import functools
 import html
-import itertools
 import json
 import math
-import random
 import uuid
-from io import BytesIO
-
-from PIL import Image, ImageDraw, ImageFont
 from datetime import datetime
 
 import altair as alt
@@ -307,6 +301,29 @@ def build_awards(matches, everyone=False):
     return cards
 
 
+PODIUM_MEDAL = ["#d4af37", "#aab0b8", "#cd7f32"]  # gold, silver, bronze: the thin line on top of each step
+
+
+def podium_html(top, ordinal):
+    """The top three of a stat as a podium: 2nd on the left, 1st in the middle (tallest), 3rd on the right.
+    top: up to three rows of (name, shown value, rank, raw value)."""
+    if not top:
+        return ""
+    heights, cells = [118, 92, 72], []
+    for pos in (1, 0, 2):
+        if pos >= len(top):
+            cells.append('<div style="flex:1;"></div>')
+            continue
+        r = top[pos]
+        cells.append(
+            f'<div style="flex:1;min-width:0;min-height:{heights[pos]}px;box-sizing:border-box;padding:10px 6px;text-align:center;'
+            f'background:rgba(128,128,128,0.10);border-top:3px solid {PODIUM_MEDAL[pos]};border-radius:4px 4px 0 0;">'
+            f'<div style="font-size:0.8rem;opacity:0.6;">{ordinal(r[2])}</div>'
+            f'<div style="font-weight:700;font-size:1.05rem;word-break:break-word;">{html.escape(r[0])}</div>'
+            f'<div style="font-weight:700;color:#2a9d8f;white-space:nowrap;">{html.escape(r[1])}</div></div>')
+    return '<div style="display:flex;align-items:flex-end;gap:6px;padding:10px 0 6px 0;">' + "".join(cells) + "</div>"
+
+
 def awards_html(cards, everyone=False, reveal=True):
     """Award name on top, winner on the left with the stat on the same line to the right.
     Tap an award to expand it and see the next two players underneath."""
@@ -319,6 +336,8 @@ def awards_html(cards, everyone=False, reveal=True):
     for title, rows, empty in cards:
         winners = [r for r in rows if r[2] == 1]
         extra = rows if not reveal else rows[len(winners):] if everyone else rows[len(winners):len(winners) + 2]
+        top = [r for r in rows if r[2] is not None][:3] if (everyone and not reveal) else []  # podium on the Stats page
+        rest = rows[len(top):] if top else extra
         who = " &amp; ".join(html.escape(r[0]) for r in winners) if winners else "No Winner Yet"
         stat = winners[0][1] if winners else empty
         arrow = '<span class="arrow"></span>' if extra else ""
@@ -335,13 +354,13 @@ def awards_html(cards, everyone=False, reveal=True):
         if not extra:
             out.append(f'<div style="{box}">{head}</div>')
             continue
-        more = "".join(
+        more = podium_html(top, ordinal) + "".join(
             f'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:8px 0 0 12px;'
             f'{"opacity:0.55;" if r[2] is None else ""}">'
             f'<div style="font-size:1.05rem;"><span style="display:inline-block;min-width:2.8em;opacity:0.6;">'
             f'{ordinal(r[2]) if r[2] else "-"}</span>{html.escape(r[0])}</div>'
             f'<div style="font-size:1rem;color:#2a9d8f;white-space:nowrap;">{html.escape(r[1])}</div></div>'
-            for r in extra)
+            for r in rest)
         out.append(f'<details class="aw" style="{box}"><summary>{head}</summary>{more}</details>')
     st.markdown("".join(out), unsafe_allow_html=True)
 
@@ -942,7 +961,6 @@ def admin_tools():
                     st.error("Another player already has that name.")
                 else:
                     rename_player(players, matches + pending, who, new)
-                    rename_in_tournaments(tournaments, who, new)
                     injured[:] = [new if p == who else p for p in injured]
                     save(data, sha, f"Rename {who} to {new}")
                     forget_names()
@@ -958,10 +976,7 @@ def admin_tools():
             st.session_state.side_flash = f"{who} is back." if hurt else f"{who} marked as injured."
             st.rerun()
         played = sum(who in (m["p1"], m["p2"]) for m in matches + pending)
-        in_tour = any(who in tm["players"] for t in tournaments for tm in t["teams"])
-        if in_tour and not played:
-            st.caption(f"{who} is in a tournament, so can't be removed.")
-        elif played:
+        if played:
             st.caption(f"{who} is in {played} match{'' if played == 1 else 'es'}, so can't be removed.")
         elif st.checkbox(f"I Want To Remove {who}", key=f"rm_ok_{who}") and st.button("Remove Player"):
             del players[who]
@@ -974,520 +989,13 @@ def admin_tools():
 
 
 
-# ---------- share cards ----------
-# Plain white, the app's own text and grey, and the teal accent. Nothing else except the podium medal lines.
-CARD_BG, CARD_TEXT, CARD_MUTED = (255, 255, 255), (49, 51, 63), (128, 128, 128)
-CARD_LINE, CARD_ACCENT, CARD_BLOCK = (230, 230, 230), (42, 157, 143), (246, 246, 247)
-CARD_MEDAL = [(212, 175, 55), (170, 170, 180), (205, 127, 50)]  # gold, silver, bronze
-CARD_W, CARD_PAD = 1080, 70
-
-@functools.lru_cache(maxsize=None)
-def card_font(size, bold=False):
-    names = ["DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf", "Arial Bold.ttf"] if bold else \
-            ["DejaVuSans.ttf", "LiberationSans-Regular.ttf", "Arial.ttf"]
-    for name in names:
-        for folder in ("", "/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/truetype/liberation/", "/Library/Fonts/"):
-            try:
-                return ImageFont.truetype(folder + name, size)
-            except OSError:
-                pass
-    try:
-        return ImageFont.load_default(size)  # Pillow 10.1+ ships a scalable fallback font
-    except TypeError:
-        return ImageFont.load_default()
-
-def fit_text(d, text, font, width):
-    if d.textlength(text, font=font) <= width:
-        return text
-    while text and d.textlength(text + "...", font=font) > width:
-        text = text[:-1]
-    return text + "..."
-
-def wrap_text(d, text, font, width):
-    lines, cur = [], ""
-    for word in text.split():
-        trial = (cur + " " + word).strip()
-        if cur and d.textlength(trial, font=font) > width:
-            lines.append(cur)
-            cur = word
-        else:
-            cur = trial
-    return lines + ([cur] if cur else [])
-
-def card_bytes(img):
-    buf = BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-def card_header(d, title, sub):
-    size = next((z for z in (64, 56, 48, 42) if d.textlength(title, font=card_font(z, True)) <= CARD_W - 2 * CARD_PAD), 42)
-    d.text((CARD_PAD, 60 + (64 - size) // 2), fit_text(d, title, card_font(size, True), CARD_W - 2 * CARD_PAD),
-           font=card_font(size, True), fill=CARD_TEXT)
-    d.text((CARD_PAD, 142), sub, font=card_font(32), fill=CARD_MUTED)
-    d.rectangle([CARD_PAD, 196, CARD_PAD + 90, 202], fill=CARD_ACCENT)
-
-def card_footer(d, H):
-    d.text((CARD_PAD, H - 70), "Squash Elo", font=card_font(28, True), fill=CARD_MUTED)
-
-def tournament_card(t, order):
-    """A PNG of the tournament: the three teams on a podium (a thin medal-coloured line on top of each step),
-    then every team's players underneath."""
-    played_n, total_n = sum(r["score"] is not None for r in t["results"]), len(t["results"])
-    d0 = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    inner = CARD_W - 2 * CARD_PAD
-    rosters = [wrap_text(d0, ", ".join(p + (" (C)" if p == tm["captain"] else "") for p in tm["players"]), card_font(28), inner)
-               for tm in order]
-    podium_top, step_h = 250, {0: 330, 1: 275, 2: 235}
-    base = podium_top + step_h[0]
-    y_list = base + 70
-    H = y_list + sum(80 + 38 * len(r) + 30 for r in rosters) + 90
-    img = Image.new("RGB", (CARD_W, H), CARD_BG)
-    d = ImageDraw.Draw(img)
-    sub = ("Final standings" if t["status"] == "done" or played_n == total_n else f"{played_n} of {total_n} games played")
-    card_header(d, t["name"], sub + "  |  " + datetime.now().strftime("%d %b %Y"))
-    bw, gap = 300, 20
-    for pos, rank in ((0, 1), (1, 0), (2, 2)):  # silver on the left, gold in the middle, bronze on the right
-        tm, x, h = order[rank], CARD_PAD + pos * (bw + gap), step_h[rank]
-        top = base - h
-        d.rectangle([x, top, x + bw, base], fill=CARD_BLOCK)
-        d.rectangle([x, top, x + bw, top + 6], fill=CARD_MEDAL[rank])
-        d.text((x + 24, top + 24), str(rank + 1), font=card_font(40, True), fill=CARD_MUTED)
-        lines = wrap_text(d, tm["name"], card_font(32, True), bw - 48)[:2]
-        if len(lines) == 2:
-            lines[1] = fit_text(d, " ".join(wrap_text(d, tm["name"], card_font(32, True), bw - 48)[1:]), card_font(32, True), bw - 48)
-        for k, line in enumerate(lines):
-            d.text((x + 24, top + 76 + 40 * k), line, font=card_font(32, True), fill=CARD_TEXT)
-        pts = str(tm["f"])
-        d.text((x + 24, top + 164), pts, font=card_font(58, True), fill=CARD_TEXT)
-        d.text((x + 24 + d.textlength(pts, font=card_font(58, True)) + 10, top + 192), "pts", font=card_font(28), fill=CARD_MUTED)
-    d.line([CARD_PAD, base, CARD_W - CARD_PAD, base], fill=CARD_LINE, width=2)
-    y = y_list
-    for i, (tm, lines) in enumerate(zip(order, rosters), 1):
-        d.line([CARD_PAD, y - 20, CARD_W - CARD_PAD, y - 20], fill=CARD_LINE, width=2)
-        d.text((CARD_PAD, y), f"{i}   {tm['name']}", font=card_font(34, True), fill=CARD_TEXT)
-        diff = f"Diff {tm['f'] - tm['a']:+d}"
-        d.text((CARD_W - CARD_PAD - d.textlength(diff, font=card_font(28)), y + 6), diff, font=card_font(28), fill=CARD_MUTED)
-        for k, line in enumerate(lines):
-            d.text((CARD_PAD + 44, y + 50 + 38 * k), line, font=card_font(28), fill=CARD_MUTED)
-        y += 80 + 38 * len(lines) + 30
-    card_footer(d, H)
-    return card_bytes(img)
-
-def leaderboard_card(rows, sub):
-    """A PNG of the leaderboard, laid out like the table in the app. rows: dicts with rank, name, rating, w, l, hurt."""
-    rows = rows[:14]
-    H = 290 + 80 * len(rows) + 110
-    img = Image.new("RGB", (CARD_W, H), CARD_BG)
-    d = ImageDraw.Draw(img)
-    card_header(d, "Squash Leaderboard", sub + "  |  " + datetime.now().strftime("%d %b %Y"))
-    f_h = card_font(24)
-    rate_x, rec_x = CARD_W - CARD_PAD - 190, CARD_W - CARD_PAD
-    d.text((CARD_PAD, 238), "Rank", font=f_h, fill=CARD_MUTED)
-    d.text((CARD_PAD + 130, 238), "Player", font=f_h, fill=CARD_MUTED)
-    d.text((rate_x - d.textlength("Rating", font=f_h), 238), "Rating", font=f_h, fill=CARD_MUTED)
-    d.text((rec_x - d.textlength("W-L", font=f_h), 238), "W-L", font=f_h, fill=CARD_MUTED)
-    y = 282
-    for r in rows:
-        d.line([CARD_PAD, y, CARD_W - CARD_PAD, y], fill=CARD_LINE, width=2)
-        d.text((CARD_PAD, y + 16), str(r["rank"]), font=card_font(36), fill=CARD_MUTED)
-        name = fit_text(d, r["name"], card_font(36, True), 470)
-        d.text((CARD_PAD + 130, y + 16), name, font=card_font(36, True), fill=CARD_TEXT)
-        if r["hurt"]:  # a small grey cross after the name
-            cx, cy = CARD_PAD + 130 + d.textlength(name, font=card_font(36, True)) + 20, y + 40
-            d.rectangle([cx - 2, cy - 8, cx + 2, cy + 8], fill=CARD_MUTED)
-            d.rectangle([cx - 8, cy - 2, cx + 8, cy + 2], fill=CARD_MUTED)
-        rate = str(r["rating"])
-        d.text((rate_x - d.textlength(rate, font=card_font(36, True)), y + 16), rate, font=card_font(36, True), fill=CARD_TEXT)
-        rec = f"{r['w']}-{r['l']}"
-        d.text((rec_x - d.textlength(rec, font=card_font(36)), y + 16), rec, font=card_font(36), fill=CARD_MUTED)
-        y += 80
-    d.line([CARD_PAD, y, CARD_W - CARD_PAD, y], fill=CARD_LINE, width=2)
-    card_footer(d, H)
-    return card_bytes(img)
-
-
-# ---------- tournament ----------
-def valid_tourney_game(a, b):
-    """Tournament games stop at 11: at 10-10 the next point wins, so 11-10 is the closest score."""
-    return max(a, b) == 11 and min(a, b) <= 10
-
-def rename_in_tournaments(tours, old, new):
-    """Give a player a new name inside every tournament (teams and results)."""
-    sw = lambda x: new if x == old else x
-    for t in tours:
-        for tm in t["teams"]:
-            tm["captain"] = sw(tm["captain"])
-            tm["players"] = [sw(p) for p in tm["players"]]
-        for r in t["results"]:
-            r["p1"], r["p2"] = sw(r["p1"]), sw(r["p2"])
-
-def adjusted_ranking():
-    """READ-ONLY: everyone, best first, on the ADJUSTED ratings only (the sidebar settings are ignored here)."""
-    final = adjusted_frames(games_key(matches))[-1] if matches else {}
-    rate = {p: final.get(p, players[p]) for p in players}
-    return sorted(players, key=lambda p: (-rate[p], p)), rate
-
-TEAM_FILL = ["#2563eb", "#dc2626", "#f3f4f6"]  # blue, red, white (team 1 is captained by the top-ranked player, and so on)
-TEAM_EDGE = ["#2563eb", "#dc2626", "#b8bec8"]
-TEAM_INK = ["#ffffff", "#ffffff", "#374151"]
-TEAM_COLOUR_NAMES = ["Blue", "Red", "White"]
-TEAM_NOUNS = ["Lobsters", "Tin Bashers", "Drop Shots", "Boasters", "Rail Riders", "Wall Huggers", "Let Merchants",
-              "Nick Pickers", "Ghosters", "Dive Bombers", "Corner Crawlers", "Sudden Deaths", "Back Wall Bandits",
-              "Volley Llamas", "T-Zone Titans", "Bounce Badgers", "Rubber Ducks", "Squash Goblins", "Kill Shot Kings",
-              "Sweaty Rackets", "Cross Court Crocs", "Tin Tigers", "Lunge Lizards", "Floor Sliders"]
-
-def new_team_names():
-    """A colour plus a squash pun, e.g. Blue Lobsters, Red Tin Bashers, White Drop Shots."""
-    return [f"{c} {n}" for c, n in zip(TEAM_COLOUR_NAMES, random.sample(TEAM_NOUNS, 3))]
-
-def draw_teams(captains, pool, rate, balanced, ks):
-    """Split the pool into three groups, one per captain; ks says how many players each group gets.
-    Random: a plain shuffle. Balanced: tries thousands of splits and picks (at random) one of the five that leave the
-    teams' AVERAGE ratings closest together, so drawing again still gives a different result."""
-    pool = list(pool)
-    cut = [0, ks[0], ks[0] + ks[1], sum(ks)]
-    parts = lambda: [pool[cut[i]:cut[i + 1]] for i in range(3)]
-    if not balanced:
-        random.shuffle(pool)
-        return parts()
-    spread = {}
-    for _ in range(4000):
-        random.shuffle(pool)
-        split = tuple(tuple(sorted(x)) for x in parts())
-        avgs = [(rate[c] + sum(rate[p] for p in sp)) / (len(sp) + 1) for c, sp in zip(captains, split)]
-        spread[split] = max(avgs) - min(avgs)
-    best = sorted(spread, key=spread.get)[:5]
-    return [list(sp) for sp in random.choice(best)]
-
-def tourney_save_game(r, x, y):
-    """Record one tournament game as a normal match: it goes into Match History and changes the ratings.
-    x is r['p1']'s score and y is r['p2']'s. Entering a game that already exists updates that match."""
-    m = next((m for m in matches if m.get("tour") == r["id"]), None)
-    bonus = shutout_bonus(x, y)
-    if m:
-        m.update(p1=r["p1"], p2=r["p2"], score=[x, y], bonus=bonus)
-        recompute(players, matches)
-    else:
-        r1, r2 = players[r["p1"]], players[r["p2"]]
-        n1, n2 = play(r1, r2, x, y, bonus)
-        players[r["p1"]], players[r["p2"]] = n1, n2
-        m = {"date": datetime.now().strftime("%Y-%m-%d %H:%M"), "p1": r["p1"], "p2": r["p2"], "score": [x, y],
-             "winner": r["p1"] if x > y else r["p2"], "bonus": bonus,
-             "p1_before": r1, "p1_after": n1, "p2_before": r2, "p2_after": n2, "tour": r["id"]}
-        matches.append(m)
-    r["score"], r["linked"] = [x, y], True
-    return m
-
-def sync_tournaments():
-    """The matches are the truth: a tournament game's score is read from its match, so editing or deleting that match in
-    Match History is reflected in the tournament too."""
-    by = {m["tour"]: m for m in matches if m.get("tour")}
-    for t in tournaments:
-        for r in t["results"]:
-            m = by.get(r["id"])
-            if m and {m["p1"], m["p2"]} == {r["p1"], r["p2"]}:
-                r["score"] = m["score"] if m["p1"] == r["p1"] else m["score"][::-1]
-            elif r.get("linked"):
-                r["score"] = None
-
-def tdlg_pick(n):
-    st.session_state.t_tap = n
-
-@st.dialog("Enter Score")
-def score_dialog(t, e):
-    """Step 1 asks for the first player's score, step 2 for the second's. Each step is its own pop-up."""
-    r = next(x for x in t["results"] if x["id"] == e["rid"])
-    first, second = e["first"], e["second"]
-    who, other = (first, second) if e["step"] == 1 else (second, first)
-    st.markdown(f"### {who}")
-    st.markdown(f"vs {other}" + (f"  |  {first} scored {e['s1']}" if e["step"] == 2 else ""))
-    button_grid("grid_ts1", [(str(n), f"tdlg{e['step']}_{n}", False, tdlg_pick, (n,)) for n in range(12)])
-    n = st.session_state.pop("t_tap", None)
-    if n is None:
-        return
-    if e["step"] == 1:
-        e["s1"], e["step"] = n, 2
-        st.session_state.t_open = True
-        st.rerun()
-    a, b = e["s1"], n
-    if not valid_tourney_game(a, b):
-        st.error(f"{a}-{b} isn't valid. Games go to 11, and at 10-10 the next point wins (11-10).")
-        return
-    x, y = (a, b) if r["p1"] == first else (b, a)
-    m = tourney_save_game(r, x, y)
-    save(data, sha, f"Tournament: {first} {a}-{b} {second}")
-    st.session_state.pop("t_entry", None)
-    st.session_state.flash = (f"Saved {first} {a}-{b} {second}.  {m['p1']}: {m['p1_before']:.0f} → {m['p1_after']:.0f}"
-                              f"  |  {m['p2']}: {m['p2_before']:.0f} → {m['p2_after']:.0f}")
-    st.rerun()
-
-def tournament_table(t, interactive):
-    """Everyone against everyone. Read along a row for that player's score against each opponent (green = won the game,
-    red = lost it, stronger colour = bigger margin). When interactive, tap a cell to enter that game."""
-    names = [p for tm in t["teams"] for p in tm["players"]]
-    codes, cols = short_codes(names), []
-    for p in names:
-        c = codes[p]
-        while c in cols:
-            c += "'"
-        cols.append(c)
-    team = {p: i for i, tm in enumerate(t["teams"]) for p in tm["players"]}
-    look = {}
-    for r in t["results"]:
-        if r["score"] is not None:
-            a, b = r["score"]
-            look[(r["p1"], r["p2"])], look[(r["p2"], r["p1"])] = (a, b), (b, a)
-    todo = "+" if interactive else "·"
-    cell = lambda p, q: "" if team[p] == team[q] else (f"{look[(p, q)][0]}-{look[(p, q)][1]}" if (p, q) in look else todo)
-    df = pd.DataFrame([[cell(p, q) for q in names] for p in names], index=names, columns=cols)
-
-    def paint(frame):
-        css = pd.DataFrame("", index=frame.index, columns=frame.columns)
-        for p in names:
-            for q, c in zip(names, cols):
-                if team[p] == team[q]:
-                    css.loc[p, c] = "background-color: rgba(128,128,128,0.15);"
-                elif (p, q) in look:
-                    a, b = look[(p, q)]
-                    css.loc[p, c] = f"background-color: rgba({'42,157,143' if a > b else '209,73,91'},{0.15 + 0.6 * abs(a - b) / 11:.2f});"
-        return css
-
-    st.subheader("Games")
-    kw = dict(height=35 * (len(names) + 1) + 3, column_config={c: st.column_config.TextColumn(c, width="small") for c in cols})
-    styled = df.style.apply(paint, axis=None)
-    if not interactive:
-        st.dataframe(styled, **kw)
-        return
-    ver = st.session_state.get("t_tbl_ver", 0)
-    ev = st.dataframe(styled, key=f"t_tbl_{ver}", on_select="rerun", selection_mode="single-cell", **kw)
-    if ev.selection.cells:
-        ri, ci = ev.selection.cells[0]
-        ci = cols.index(ci) if isinstance(ci, str) else ci
-        st.session_state.t_tbl_ver = ver + 1  # a fresh table, so the same cell can be tapped again
-        p, q = names[ri], names[ci]
-        if team[p] != team[q]:
-            r = next(x for x in t["results"] if {x["p1"], x["p2"]} == {p, q})
-            st.session_state.t_entry = {"tid": t["id"], "rid": r["id"], "first": p, "second": q, "step": 1, "s1": None}
-            st.session_state.t_open = True
-        st.rerun()
-    e = st.session_state.get("t_entry")
-    if e and e["tid"] == t["id"] and st.session_state.pop("t_open", False):
-        score_dialog(t, e)
-
-def make_fixtures(teams):
-    """Every player plays every player on the other two teams: 9 games per pairing, 27 games in total."""
-    out = []
-    for i in range(len(teams)):
-        for j in range(i + 1, len(teams)):
-            for a in teams[i]["players"]:
-                for b in teams[j]["players"]:
-                    out.append({"id": uuid.uuid4().hex[:8], "p1": a, "p2": b, "score": None})
-    return out
-
-def tourney_stats(t):
-    """READ-ONLY: per-player and per-team numbers. Teams are ranked by TOTAL POINTS WON (games won don't count)."""
-    per = {p: {"g": 0, "w": 0, "f": 0, "a": 0} for tm in t["teams"] for p in tm["players"]}
-    for r in t["results"]:
-        if r["score"] is None:
-            continue
-        a, b = r["score"]
-        for who, got, gave in ((r["p1"], a, b), (r["p2"], b, a)):
-            d = per[who]
-            d["g"] += 1
-            d["w"] += 1 if got > gave else 0
-            d["f"] += got
-            d["a"] += gave
-    teams = []
-    for i, tm in enumerate(t["teams"]):
-        ds = [per[p] for p in tm["players"]]
-        teams.append({"idx": i, "name": tm["name"], "captain": tm["captain"], "players": tm["players"],
-                      **{k: sum(d[k] for d in ds) for k in ("g", "w", "f", "a")}})
-    return per, sorted(teams, key=lambda x: (-x["f"], -(x["f"] - x["a"])))
-
-def scoreboard_html(order):
-    """One row per team, best first: total points big on the right, a bar showing how close the race is."""
-    top = max(1, order[0]["f"])
-    uneven = len({len(x["players"]) for x in order}) > 1
-    out = []
-    for i, tm in enumerate(order, 1):
-        roster = ", ".join(html.escape(p) + (" (C)" if p == tm["captain"] else "") for p in tm["players"])
-        out.append(
-            '<div style="border-top:1px solid rgba(128,128,128,0.25);padding:14px 4px;">'
-            '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;">'
-            '<div style="display:flex;align-items:baseline;min-width:0;">'
-            f'<span style="width:22px;text-align:right;margin-right:8px;font-weight:700;opacity:0.65;flex:none;">{i}</span>'
-            f'<span style="font-weight:700;font-size:1.4rem;">{html.escape(tm["name"])}</span></div>'
-            f'<div style="font-weight:700;font-size:1.6rem;color:#2a9d8f;white-space:nowrap;">{tm["f"]} '
-            '<span style="font-size:0.9rem;opacity:0.7;">pts</span></div></div>'
-            '<div style="height:10px;margin:6px 0 0 30px;border-radius:5px;background:rgba(128,128,128,0.16);">'
-            f'<div style="height:100%;width:{max(3, 100 * tm["f"] / top):.1f}%;border-radius:5px;'
-            f'background:{TEAM_FILL[tm["idx"]]};box-shadow:inset 0 0 0 1px rgba(128,128,128,0.45);"></div></div>'
-            f'<div style="margin:8px 0 0 30px;font-size:0.9rem;opacity:0.75;">{roster}</div>'
-            f'<div style="margin:2px 0 0 30px;font-size:0.9rem;opacity:0.75;">Games won {tm["w"]} of {tm["g"]} '
-            f'| Points against {tm["a"]} | Difference {tm["f"] - tm["a"]:+d}'
-            f'{f" | {tm[chr(102)] / tm[chr(103)]:.1f} per game" if uneven and tm["g"] else ""}</div></div>')
-    return "".join(out)
-
-def tug_html(t):
-    """One tug-of-war bar per pairing of teams: the points each side has won, and the bar splits by share of points."""
-    owner = {p: i for i, tm in enumerate(t["teams"]) for p in tm["players"]}
-    pts = {}
-    for r in t["results"]:
-        pair = pts.setdefault((owner[r["p1"]], owner[r["p2"]]), [0, 0])
-        if r["score"] is not None:
-            pair[0] += r["score"][0]
-            pair[1] += r["score"][1]
-    out = []
-    for (i, j), (fa, fb) in pts.items():
-        A, B = t["teams"][i], t["teams"][j]
-        share = 50 if fa + fb == 0 else 100 * fa / (fa + fb)
-        lead = lambda x, y: "font-weight:700;color:#2a9d8f;" if x > y else ""
-        out.append(
-            '<div style="margin:14px 0 20px;">'
-            '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;">'
-            f'<div><span style="font-weight:700;">{html.escape(A["name"])}</span> '
-            f'<span style="font-size:1.4rem;{lead(fa, fb)}">{fa}</span></div>'
-            f'<div style="text-align:right;"><span style="font-size:1.4rem;{lead(fb, fa)}">{fb}</span> '
-            f'<span style="font-weight:700;">{html.escape(B["name"])}</span></div></div>'
-            '<div style="display:flex;height:12px;margin-top:6px;border-radius:6px;overflow:hidden;box-shadow:0 0 0 1px rgba(128,128,128,0.45);">'
-            f'<div style="width:{share:.1f}%;background:{TEAM_FILL[i]};"></div>'
-            f'<div style="flex:1;background:{TEAM_FILL[j]};"></div></div></div>')
-    return "".join(out)
-
-def toggle_pool(name):
-    """Tap a player to include them in the tournament, tap again to remove. One pick too many drops the earliest."""
-    need = sum(st.session_state.get("t_sizes", [3, 3, 3])) - 3
-    sel = st.session_state.get("t_pool", [])
-    st.session_state.t_pool = [p for p in sel if p != name] if name in sel else (sel + [name])[-need:]
-
-def set_team_size(i, n):
-    sizes = list(st.session_state.get("t_sizes", [3, 3, 3]))
-    sizes[i] = n
-    st.session_state.t_sizes = sizes
-
-@st.fragment
-def tournament_setup():
-    ranking, rate = adjusted_ranking()
-    out = [p for p in ranking if p in injured]
-    ranking = [p for p in ranking if p not in injured]  # injured players can't be captains or play
-    if len(ranking) < 6:
-        st.info("A tournament needs at least 6 healthy players.")
-        return
-    sizes = list(st.session_state.get("t_sizes", [3, 3, 3]))
-    captains, others = ranking[:3], ranking[3:]
-    st.subheader("Set Up A Tournament")
-    if out:
-        st.caption("Out injured: " + ", ".join(out))
-    st.markdown("**Players Per Team**")
-    for i, c in enumerate(captains):
-        st.markdown(f"{TEAM_COLOUR_NAMES[i]} team, captain {c}")
-        button_grid(f"grid_tsize{i}", [(str(n), f"tz_{i}_{n}", n == sizes[i], set_team_size, (i, n)) for n in range(2, 7)], cols=5)
-    need = sum(sizes) - 3
-    if need > len(others):
-        st.error(f"These sizes need {sum(sizes)} players, but only {len(ranking)} are available.")
-        return
-    ks = [n - 1 for n in sizes]
-    sel = [p for p in st.session_state.get("t_pool", others[:need]) if p in others][:need]
-    st.session_state.t_pool = sel
-    st.markdown("**Captains**")
-    st.markdown("\n".join(f"{i}. **{c}** ({rate[c]:.0f})" for i, c in enumerate(captains, 1)))
-    st.markdown(f"**Tap {need} Players**")
-    button_grid("grid_tpool", [(n, f"tp_{n}", n in sel, toggle_pool, (n,)) for n in others])
-    st.caption(f"{len(sel)} of {need} picked")
-    with st.container(key="grid_tdraw"):
-        c1, c2 = st.columns(2)
-        rand = wide_button(c1, "Random Draw", key="t_rand")
-        bal = wide_button(c2, "Balanced Draw", key="t_bal")
-    if rand or bal:
-        if len(sel) != need:
-            st.error(f"Pick exactly {need} players first.")
-        else:
-            st.session_state.t_draft = {"captains": captains, "split": draw_teams(captains, sel, rate, bool(bal), ks),
-                                        "names": new_team_names()}
-    draft = st.session_state.get("t_draft")
-    if draft and (draft["captains"] != captains or [len(x) for x in draft["split"]] != ks
-                  or sorted(sum(draft["split"], [])) != sorted(sel)):
-        draft = None  # the picks, the team sizes or the captains have changed since the draw
-    if draft:
-        labels = draft["names"]
-        st.markdown("**The Teams**")
-        for nm, c, sp in zip(labels, captains, draft["split"]):
-            st.markdown(f"**{nm}**  \n{c} (C), {', '.join(sp)}  \nAverage rating {(rate[c] + sum(rate[p] for p in sp)) / (len(sp) + 1):.0f}")
-        if st.button("New Team Names", key="t_names"):
-            draft["names"] = new_team_names()
-            st.rerun(scope="fragment")
-        name = st.text_input("Tournament Name", value=f"Tournament {datetime.now().strftime('%B %Y')}", key="t_name")
-        if st.button("Start Tournament", type="primary", key="t_start"):
-            teams = [{"name": nm, "captain": c, "players": [c] + sp} for nm, c, sp in zip(labels, captains, draft["split"])]
-            fixtures = make_fixtures(teams)
-            tournaments.append({"id": uuid.uuid4().hex[:8], "name": name.strip() or "Tournament",
-                                "date": datetime.now().strftime("%Y-%m-%d"), "status": "active", "sizes": sizes,
-                                "teams": teams, "results": fixtures})
-            save(data, sha, f"Start tournament {name.strip()}")
-            st.session_state.pop("t_draft", None)
-            st.session_state.pop("t_pool", None)
-            st.session_state.flash = f"Started {name.strip() or 'Tournament'}. {len(fixtures)} games to play."
-            st.rerun()
-
-def tournament_view(t, order):
-    played_n, total_n = sum(r["score"] is not None for r in t["results"]), len(t["results"])
-    st.subheader(t["name"])
-    if t["status"] == "active":
-        st.progress(played_n / total_n, text=f"{played_n} of {total_n} games played")
-        if played_n:
-            gap = order[0]["f"] - order[1]["f"]
-            st.caption(f"{order[0]['name']} lead by {gap} point{'' if gap == 1 else 's'}." if gap else "The top teams are level on points.")
-    st.markdown(scoreboard_html(order), unsafe_allow_html=True)
-    if t["status"] == "done" or played_n == total_n:
-        st.success(f"{order[0]['name']} win with {order[0]['f']} points." if order[0]["f"] > order[1]["f"]
-                   else "The top teams finished level on points.")
-
-def tournament_details(t, per, interactive):
-    teams = {p: tm["name"] for tm in t["teams"] for p in tm["players"]}
-    rows = sorted(({"Player": p, "Team": teams[p], "Played": d["g"], "Won": d["w"], "Lost": d["g"] - d["w"],
-                    "Pts For": d["f"], "Pts Against": d["a"], "Diff": d["f"] - d["a"]} for p, d in per.items()),
-                  key=lambda x: (-x["Pts For"], -x["Diff"], x["Player"]))
-    st.subheader("Team Vs Team")
-    st.markdown(tug_html(t), unsafe_allow_html=True)
-    tournament_table(t, interactive)
-    st.subheader("Players")
-    st.dataframe(pd.DataFrame(rows), hide_index=True, height=35 * (len(rows) + 1) + 3,
-                 column_config={"Diff": st.column_config.NumberColumn("Diff", format="%+d")})
-
-def tournament_manage(t, order):
-    with st.expander("Manage Tournament"):
-        if t["status"] == "active":
-            if st.button("Finish Tournament", key="t_finish"):
-                t["status"] = "done"
-                t["final"] = [{"team": x["name"], "points": x["f"]} for x in order]
-                save(data, sha, f"Finish tournament {t['name']}")
-                st.session_state.flash = f"{t['name']} finished. {order[0]['name']} came first with {order[0]['f']} points."
-                st.rerun()
-        elif not any(x["status"] == "active" for x in tournaments) and st.button("Reopen Tournament", key="t_reopen"):
-            t["status"] = "active"
-            t.pop("final", None)
-            save(data, sha, f"Reopen tournament {t['name']}")
-            st.session_state.flash = f"{t['name']} is open again."
-            st.rerun()
-        if st.checkbox("I Want To Delete This Tournament And Its Games", key=f"t_del_ok_{t['id']}") and st.button("Delete Tournament", key="t_delete"):
-            ids = {r["id"] for r in t["results"]}
-            matches[:] = [m for m in matches if m.get("tour") not in ids]
-            recompute(players, matches)
-            tournaments.remove(t)
-            save(data, sha, f"Delete tournament {t['name']}")
-            st.session_state.flash = "Tournament deleted."
-            st.rerun()
-
-
 # ---------- page ----------
 st.set_page_config(page_title="Squash Elo", initial_sidebar_state="collapsed")
 st.title("Squash Elo")
 data, sha = load()
 players, matches = data["players"], data["matches"]
-injured = data.setdefault("injured", [])  # players who are out injured: not eligible for tournaments
-tournaments = data.setdefault("tournaments", [])  # monthly team tournaments; their games are normal matches too
+injured = data.setdefault("injured", [])  # players who are out injured (shown with a small cross)
 pending = data.setdefault("pending", [])  # results waiting for approval: they change nothing until approved
-sync_tournaments()
 authed = st.session_state.get("auth", False)
 
 with st.expander("Logged In" if authed else "Login (Needed To Edit)"):
@@ -1535,7 +1043,7 @@ st.markdown("""
     min-width: 0 !important; flex: 1 1 0 !important; width: auto !important; }
 [class*="st-key-grid_"] button { min-height: 2.8rem; padding: 0.25rem 0.2rem; }
 [class*="st-key-grid_"] button p { font-size: 0.9rem; line-height: 1.1; overflow-wrap: anywhere; }
-.st-key-grid_s1 button p, .st-key-grid_s2 button p, .st-key-grid_ts1 button p, .st-key-grid_ts2 button p { font-size: 1.15rem; font-weight: 600; }
+.st-key-grid_s1 button p, .st-key-grid_s2 button p { font-size: 1.15rem; font-weight: 600; }
 </style>
 """, unsafe_allow_html=True)
 
@@ -1559,7 +1067,7 @@ with st.sidebar:
 
 
 public_tabs = {2: ["Stats"]}.get(MODE, [])  # mode 2: everyone can see Stats, no login needed
-pages = ["Leaderboard", "Enter Match", "Match History", "Player History", "Tournament"] + (extra_tabs if authed else public_tabs)
+pages = ["Leaderboard", "Enter Match", "Match History", "Player History"] + (extra_tabs if authed else public_tabs)
 if st.session_state.get("page") not in pages:
     st.session_state.page = "Leaderboard"
 page = st.radio("Page", pages, horizontal=True, key="page", label_visibility="collapsed")
@@ -1579,12 +1087,6 @@ if page == "Leaderboard":
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, height=35 * (len(rows) + 1) + 3,
                      column_config={"Win %": st.column_config.NumberColumn("Win %", format="%.0f%%")})
-        with st.expander("Share Card"):
-            png = leaderboard_card([{"rank": i, "name": p, "rating": round(rating_of(p)), "w": stats[p][0], "l": stats[p][1],
-                                     "hurt": p in injured} for i, p in enumerate(ranking_list, 1)],
-                                   "Adjusted ratings" if adjusted_on else "Ratings")
-            st.image(png)
-            st.download_button("Download Image", png, file_name="squash_leaderboard.png", mime="image/png", key="dl_lb")
     else:
         st.info("No players yet.")
 
@@ -1756,7 +1258,7 @@ elif page == "Match History":
                 if save_clicked:
                     if e1 == e2:
                         st.error("Pick two different players.")
-                    elif not (valid_game(s1, s2) or (m.get("tour") and valid_tourney_game(s1, s2))):
+                    elif not valid_game(s1, s2):
                         st.error(f"{s1}-{s2} isn't valid. {SCORE_RULES}")
                     else:
                         m.update(p1=e1, p2=e2, score=[s1, s2], bonus=shutout_bonus(s1, s2))
@@ -1851,34 +1353,6 @@ elif page == "Player History":
         else:
             st.info("No players yet.")
     player_history()
-
-# ----- tournament -----
-elif page == "Tournament":
-    active = next((t for t in reversed(tournaments) if t["status"] == "active"), None)
-    choices = ([active] if active else []) + [t for t in reversed(tournaments) if t["status"] == "done"]
-    if not active:
-        if authed:
-            tournament_setup()
-        else:
-            st.info("No tournament is running right now.")
-        if choices:
-            st.subheader("Past Tournaments")
-    if choices:
-        shown = choices[0]
-        if len(choices) > 1 or not active:  # no key: the dropdown starts again on the first one when the list changes
-            k = pick(st, "Tournament", list(range(len(choices))), label_visibility="collapsed",
-                     format_func=lambda i: choices[i]["name"] + (" (in progress)" if choices[i]["status"] == "active"
-                                                                 else f"  |  {choices[i]['date']}"))
-            shown = choices[k]
-        per, order = tourney_stats(shown)
-        tournament_view(shown, order)
-        tournament_details(shown, per, authed and shown["status"] == "active")
-        with st.expander("Share Card"):
-            png = tournament_card(shown, order)
-            st.image(png)
-            st.download_button("Download Image", png, file_name="squash_tournament.png", mime="image/png", key=f"dl_t_{shown['id']}")
-        if authed:
-            tournament_manage(shown, order)
 
 # ----- awards -----
 elif page in ("Awards", "Stats"):
